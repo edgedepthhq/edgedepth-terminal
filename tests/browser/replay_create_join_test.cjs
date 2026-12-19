@@ -176,7 +176,7 @@ async function run(box) {
         assert.equal(c.end_timestamp, end);
         assert.equal(c.anchor_timestamp, anchor);
         // The first chart page rides with the join; the client does not ask again.
-        assert.deepEqual(log.joins[0].preload_candles, { timeframe: 300, count: 720 });
+        assert.deepEqual(log.joins[0].preload_candles, { timeframe: 300, count: 720, as_of: true });
         assert.equal(log.candleRequests || 0, 0, "the preloaded page must not be requested a second time");
       } else if (box === "old") {
         assert.equal(log.posts.length, 1, "an older box falls back to exactly one POST");

@@ -267,7 +267,7 @@ void StreamManager::request_historical_candles(const Terminal::Pair& pair, int64
 
 void StreamManager::request_candles_before(
     const Terminal::Pair& pair, int64_t timeframe,
-    int64_t before_timestamp_ms, size_t count) const
+    int64_t before_timestamp_ms, size_t count, bool as_of) const
 {
     json request = {
         {"method", "get_historical_candles"},
@@ -281,6 +281,8 @@ void StreamManager::request_candles_before(
             {"end_time", before_timestamp_ms}
         }}
     };
+    // A server without as_of ignores it and sends the whole period, unmarked.
+    if (as_of) request["data"]["as_of"] = true;
     send_message(request.dump());
 }
 

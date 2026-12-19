@@ -159,5 +159,32 @@ int main() {
               "no quote before the first or after fifteen stale seconds");
         check(quotes.at(1200).best_ask == 100.3, "at() still answers the as-of quote");
     }
+    // A native quote beside the sampled book. EULUSDT, 30 Nov 2026: the book
+    // and the tape were at 0.7868 / 0.7872 while the quote lines stayed at
+    // 0.7852 / 0.7857, a quote the book had overtaken.
+    {
+        const double tick = 0.0001;
+        Terminal::BookTicker q{};
+        check(!realtime_quote_stands(q, 5000, 0.7868, 0.7872, tick), "no quote, nothing to stand");
+        q.timestamp_ms = 4000; q.best_bid = 0.7852; q.best_ask = 0.7857;
+        check(!realtime_quote_stands(q, 5000, 0.7868, 0.7872, tick),
+              "a quote older than the book that names another top of book is overtaken");
+        check(realtime_quote_stands(q, 5000, 0.7852, 0.7857, tick),
+              "an older quote the book agrees with stands (a quiet top of book)");
+        check(!realtime_quote_stands(q, 5000, 0.7852, 0.7858, tick) &&
+              !realtime_quote_stands(q, 5000, 0.7851, 0.7857, tick),
+              "one side a tick away is another top of book");
+        check(realtime_quote_stands(q, 5000, 0.7852 + tick * 0.4, 0.7857 - tick * 0.4, tick),
+              "less than half a tick is the same price");
+        q.timestamp_ms = 5001;
+        check(realtime_quote_stands(q, 5000, 0.7868, 0.7872, tick),
+              "a quote newer than the book leads it");
+        q.timestamp_ms = 5000;
+        check(realtime_quote_stands(q, 5000, 0.7868, 0.7872, tick),
+              "a quote of the book's own transaction time stands");
+        q.timestamp_ms = 4000;
+        check(realtime_quote_stands(q, 0, 0, 0, tick), "with no book sample the quote is all there is");
+        check(!realtime_quote_stands(q, 5000, 0.7852 + 1e-9, 0.7857, 0), "no tick: prices compare exactly");
+    }
     return failures ? 1 : 0;
 }

@@ -87,6 +87,10 @@ int main() {
     EmscriptenWebSocketMessageEvent msg{ws.get_handle(), &byte, 1, false};
     sockets[msg.socket].message(0, &msg, sockets[msg.socket].user);
     assert(messages == 1 && ws.last_frame_age_ms() == 0);
+    const double last_message_at = clock_ms;
+    double gap_from = 0;
+    bool planned = false;
+    assert(!ws.take_reconnect_gap(gap_from, planned));
     clock_ms += 16000;
     char status[80];
     ws.format_connection_status(status, sizeof(status));
@@ -97,6 +101,9 @@ int main() {
     ws.tick(); assert(sockets.empty());
     clock_ms += 1000; ws.tick(); opened(ws);
     assert(connects == 2 && sent.size() == 2);
+    assert(ws.take_reconnect_gap(gap_from, planned));
+    assert(gap_from == last_message_at && !planned);
+    assert(!ws.take_reconnect_gap(gap_from, planned));
     assert(ws.last_frame_age_ms() < 0); // Old traffic cannot make the new socket fresh.
     EmscriptenWebSocketOpenEvent late_open{obsolete_id};
     obsolete.open(0, &late_open, obsolete.user);
@@ -134,6 +141,8 @@ int main() {
     assert(ws.last_close().code == 0);
     clock_ms += 30000; ws.tick(); opened(ws);
 
+    const double opened_at = clock_ms;
+    assert(ws.take_reconnect_gap(gap_from, planned) && !planned);
     // An error followed by close must preserve the server's restart notice.
     error_socket = sockets[ws.get_handle()];
     error.socket = ws.get_handle();
@@ -152,8 +161,9 @@ int main() {
     assert(ws.planned_restart_active());
     clock_ms += 1999; ws.tick(); assert(sockets.empty());
     clock_ms += 1; ws.tick(); opened(ws);
-    assert(ws.take_reconnected_after_restart());
-    assert(!ws.take_reconnected_after_restart());
+    assert(ws.take_reconnect_gap(gap_from, planned));
+    assert(planned && gap_from == opened_at);
+    assert(!ws.take_reconnect_gap(gap_from, planned));
     assert(ws.last_close().code == 0);
 
     // A closing readyState without a callback gets the same bounded grace.

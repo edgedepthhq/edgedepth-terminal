@@ -37,7 +37,8 @@ DataContext DataContext::create_replay_context(
     int ws_handle,
     int64_t start_time_ms,
     int64_t default_timeframe_sec,
-    bool primary_history_preloaded)
+    bool primary_history_preloaded,
+    bool history_as_of)
 {
     DataContext ctx;
     ctx.source = DataSource::Replay;
@@ -91,7 +92,7 @@ DataContext DataContext::create_replay_context(
         // Register callbacks on replay StreamManager for incoming replay data
         ctx.candles->subscribe();
         ctx.candles->mark_ready_for_replay();
-        ctx.candles->set_replay_time(start_time_ms);
+        ctx.candles->set_replay_time(start_time_ms, history_as_of);
         // Request historical candles UP TO the replay start time.
         // This gives the chart visual context - the candles BEFORE the replay point.
         // Uses the live WS handle to send the request to the server. A box that
@@ -101,7 +102,7 @@ DataContext DataContext::create_replay_context(
         if (!primary_history_preloaded) {
             ctx.streams->request_candles_before(
                 primary_pair, default_timeframe_sec, start_time_ms,
-                CandleManager::REPLAY_START_PRELOAD_CANDLES);
+                CandleManager::REPLAY_START_PRELOAD_CANDLES, history_as_of);
         }
         // Compare markets: the same construction per extra symbol, so each
         // builds its own candles from the merged tape and carries its own
@@ -112,10 +113,10 @@ DataContext DataContext::create_replay_context(
             auto cm = std::make_unique<CandleManager>(pair, default_timeframe_sec, *ctx.streams);
             cm->subscribe();
             cm->mark_ready_for_replay();
-            cm->set_replay_time(start_time_ms);
+            cm->set_replay_time(start_time_ms, history_as_of);
             ctx.streams->request_candles_before(
                 pair, default_timeframe_sec, start_time_ms,
-                CandleManager::REPLAY_START_PRELOAD_CANDLES);
+                CandleManager::REPLAY_START_PRELOAD_CANDLES, history_as_of);
             ctx.owned_compare_candles.push_back(std::move(cm));
         }
         // Scrub-preview store (ghost candles): fetch the FULL replay window in

@@ -119,6 +119,11 @@ message Candle {
     int64 timeframe = 11;
     bool final = 12;
     bool trade_stats_unavailable = 13;
+    // Fields 14 and 15 are already assigned by compatible data sources.
+    // Set on the last candle of a history batch asked with "as_of": the batch
+    // holds nothing traded at or after this time, so that candle may be a
+    // period still forming at it.
+    int64 as_of_ms = 16;
 }
 
 message Volume {

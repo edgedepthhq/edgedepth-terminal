@@ -305,18 +305,27 @@ ChartWidget::ChartWidget(
     if (chart_instance_ > 1 && replay_ctx) {
         // A secondary chart opened during a replay: its own manager on the
         // replay StreamManager, built the way DataContext builds the compare
-        // managers, then brought to the playhead exactly as a seek would. The
-        // context lists it so later seeks, trims and suppressions reach it;
+        // managers. The context lists it so later seeks and trims reach it;
         // the chart is a replay widget, so it closes with the replay and is
         // erased a frame before the context (and this StreamManager) is freed.
         owned_candles_ = std::make_unique<CandleManager>(
             pair_, candles().timeframe_seconds(), ctx_.stream_mgr());
         owned_candles_->subscribe();
         owned_candles_->mark_ready_for_replay();
-        int64_t playhead_ms = ctx_.replay_mgr().interpolated_time_ms();
-        if (playhead_ms <= 0 && replay_ctx->candles)
-            playhead_ms = replay_ctx->candles->replay_start_time_ms();
-        owned_candles_->reset_for_seek(playhead_ms);
+        // The tape does not restart for a new chart, so it joins where the
+        // market's running manager has played to (paused included): history
+        // as of that print, then the prints after it. The replay clock runs
+        // ahead of the last print and would ask for prints not yet played.
+        // While a seek is loading the tape is about to restart at its target.
+        const CandleManager* running = replay_ctx->candles_for(pair_);
+        if (running && running->replay_tape_known() && !ctx_.replay_mgr().is_loading()) {
+            owned_candles_->join_replay(*running);
+        } else {
+            int64_t playhead_ms = ctx_.replay_mgr().interpolated_time_ms();
+            if (playhead_ms <= 0 && replay_ctx->candles)
+                playhead_ms = replay_ctx->candles->replay_start_time_ms();
+            owned_candles_->reset_for_seek(playhead_ms);
+        }
         replay_ctx->chart_candles.push_back(owned_candles_.get());
         replay_candles_ctx_ = replay_ctx;
         liq_field_.set_candles(owned_candles_.get());
@@ -4422,6 +4431,7 @@ void ChartWidget::render_crosshair(const ImPlotPoint& mouse_pos) const {
     const double x_normalized = (snapped_time - x_axis_min_) / x_range;
     const float plot_width = crosshair_state_.last_plot_max.x - crosshair_state_.first_plot_min.x;
     const float snap_x = crosshair_state_.first_plot_min.x + static_cast<float>(x_normalized * plot_width);
+    ui_test::mark_rect("chart.crosshair", ImVec2(snap_x, line_top), ImVec2(snap_x + 1, line_bottom));
     // Y position based on hovered plot
     float mouse_y = 0.0f;
     double y_range = crosshair_state_.hovered_y_max - crosshair_state_.hovered_y_min;

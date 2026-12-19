@@ -3,8 +3,10 @@
 // data_context.h - Dual-context state isolation for live/replay modes
 //
 // The DemoNetDriver pattern: create parallel data pipelines that feed into
-// the same rendering code. Live managers keep running during replay so
-// exiting replay requires no re-sync.
+// the same rendering code. Live managers keep their state during replay, but
+// their feeds are paused (StreamManager::pause_live_subscriptions), so the
+// return to live re-subscribes and refetches the candles the replay's span
+// missed (candle_refetch::LivePause in main.cpp).
 //
 // DataContext owns a complete set of managers for one data source.
 // The AppState maintains two: live_ctx (always active) and replay_ctx
@@ -127,7 +129,8 @@ struct DataContext {
         int ws_handle,
         int64_t start_time_ms,
         int64_t default_timeframe_sec = 300,
-        bool primary_history_preloaded = false);
+        bool primary_history_preloaded = false,
+        bool history_as_of = true);
 
     // No copy - unique_ptrs own the managers.
     // Destructor + move ops defined in .cpp where full types are visible.

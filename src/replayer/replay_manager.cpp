@@ -1547,21 +1547,11 @@ void ReplayManager::skip_backward_to(int64_t timestamp_ms) {
             ++replay_dispatch_count;
         };
 
-        // Suppress candle messages during buffer replay only (not ongoing).
-        // Server candle messages carry accumulated OHLCV for their tick
-        // period - replaying them after a rewind would re-introduce price
-        // data from after the rewind target. Trades rebuild candles correctly.
-        replay_ctx_->each_candles([](CandleManager& cm) { cm.set_suppress_candle_messages(true); });
-
         // Replay up to target + 1s slack. This rebuilds state AT the target
         // (OB snapshot, recent trades for the trades widget). The backend
         // delivers everything after the target once it processes our seek.
         bool ok = history_buffer_->replay_from(timestamp_ms, timestamp_ms + 1000, ob_restore, replay_msg);
         (void)ok;
-
-        // Re-enable candle messages - the backend will stream fresh data
-        // from the rewind target once it processes our skip_forward.
-        replay_ctx_->each_candles([](CandleManager& cm) { cm.set_suppress_candle_messages(false); });
 
         // Tell the backend to seek to the rewind target using trailing-edge
         // debounce. Rapid << presses coalesce into ONE backend message.
@@ -2243,7 +2233,11 @@ void ReplayManager::create_replay_data_context() {
             ws_handle,
             playback_start_ms,
             info_.timeframe_ms / 1000,  // Use the chart's timeframe, not hardcoded 5m
-            history_preloaded_
+            history_preloaded_,
+            // A pack's engine opens exactly where it is asked. A box may open
+            // up to 59 s before a start that is not on a minute.
+            pack_mode_ || replay_create::opens_where_asked(
+                info_.start_time_ms, info_.end_time_ms, pending_.anchor_ms)
         ));
     history_preloaded_ = false;
     replay_ctx_ = std::move(ctx);
@@ -2456,11 +2450,6 @@ void ReplayManager::drip_feed_pending_replay() {
         drip_feed_active_ = false;
         using_local_clock_ = false;
         drip_feed_end_ms_ = 0;  // Reset so std::max doesn't carry stale values
-        // Re-enable candle messages now that drip-feed catch-up is done.
-        // Normal streaming from the backend will have correct incremental data.
-        if (replay_ctx_) {
-            replay_ctx_->each_candles([](CandleManager& cm) { cm.set_suppress_candle_messages(false); });
-        }
         // Reset OB update_ids - the backend stream has been running at the
         // original position during the entire drip-feed. Its update_id chain
         // doesn't match the buffer's OB chain. Without resetting, every

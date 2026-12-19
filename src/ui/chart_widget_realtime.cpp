@@ -319,6 +319,14 @@ void ChartWidget::update_realtime() {
     const bool healthy = rt_book_valid_ && rt_latest_ && rt_latest_->timestamp_ms <= clock &&
         clock - rt_latest_->timestamp_ms <= 15000;
     if (healthy) rt_last_good_ = rt_latest_;
+    // A quote the book has overtaken is not drawn: the tip, the dashed lines,
+    // the ladder's marks, the price fit and the alert price all read the
+    // book's best bid and ask until a newer quote arrives.
+    if (healthy && rt_quote_.timestamp_ms > 0 &&
+        !realtime_quote_stands(rt_quote_, rt_latest_->timestamp_ms, rt_latest_->bid, rt_latest_->ask, tick_size_)) {
+        rt_quote_ = {};
+        rt_quote_bid_since_ms_ = rt_quote_ask_since_ms_ = 0;
+    }
     if (!ctx_.replay_mgr().is_active() &&
         (failure.count != rt_reported_failure_ || (rt_was_healthy_ && !healthy))) {
         const char* reason = failure.count != rt_reported_failure_ || !rt_book_valid_
@@ -388,6 +396,15 @@ void ChartWidget::render_realtime() {
         rt_latest_->timestamp_ms <= rt_clock_ms_ && rt_clock_ms_ - rt_latest_->timestamp_ms <= 15000;
     rt_dom_frame_.book = fresh ? rt_latest_ : rt_last_good_;
     rt_dom_frame_.quote = rt_quote_;
+    // Browser tests: the top of book this frame draws, and whether it is the
+    // native quote or the sampled book's own.
+    if (ui_test::enabled() && rt_dom_frame_.book) {
+        EM_ASM({
+            Module['edRtQuote'] = ({bid: $0, ask: $1, native: !!$2, quoteAt: $3, bookAt: $4, bookBid: $5, bookAsk: $6});
+        }, rt_dom_frame_.bid(), rt_dom_frame_.ask(), rt_dom_frame_.native_quote() ? 1 : 0,
+            double(rt_dom_frame_.quote.timestamp_ms), double(rt_dom_frame_.book->timestamp_ms),
+            rt_dom_frame_.book->bid, rt_dom_frame_.book->ask);
+    }
     rt_dom_frame_.frame = ImGui::GetFrameCount();
     rt_dom_frame_.clock_ms = rt_clock_ms_;
     rt_dom_frame_.native_tick = rt_renderer_ ? rt_renderer_->get_native_bucket_size() : 0;

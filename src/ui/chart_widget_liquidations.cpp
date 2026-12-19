@@ -1,3 +1,4 @@
+#include "core/ui_test_marks.h"
 #include "ui/chart_widget.h"
 #include "core/candle_manager.h"
 #include "core/liquidation_heatmap_manager.h"
@@ -151,6 +152,9 @@ void ChartWidget::render_realtime_liquidation_strip() {
         if(ImGui::IsItemHovered())Theme::tooltip("%s",liq_status_);
     } else if(view.count==0 && wide){ImGui::SameLine(0,12);ImGui::TextDisabled("No reports in view");}
     const float height=std::min(requested_height,std::max(60.0f,ImGui::GetContentRegionAvail().y-4));
+    // The chart's own side padding (render_chart, the indicator panes): BeginAlignedPlots evens out only the
+    // axis gutters, so a pane on the theme's zero padding was 20 px wider and stretched the crosshair.
+    ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding,ImVec2(10,ImPlot::GetStyle().PlotPadding.y));
     if(ImPlot::BeginPlot("##LiquidationActivity",ImVec2(-1,height),ImPlotFlags_NoTitle|ImPlotFlags_NoLegend|ImPlotFlags_NoMouseText|ImPlotFlags_NoInputs)){
         ImPlot::SetupAxis(ImAxis_X1,nullptr,ImPlotAxisFlags_None);
         ImPlot::SetupAxis(ImAxis_Y1,nullptr,ImPlotAxisFlags_Opposite|ImPlotAxisFlags_NoTickLabels);
@@ -161,6 +165,7 @@ void ChartWidget::render_realtime_liquidation_strip() {
         ImPlot::SetupFinish();
         auto* draw=ImPlot::GetPlotDrawList();const auto pos=ImPlot::GetPlotPos(),size=ImPlot::GetPlotSize();
         crosshair_state_.last_plot_max=ImVec2(pos.x+size.x,pos.y+size.y);
+        ui_test::mark_rect("chart.liq_pane",pos,ImVec2(pos.x+size.x,pos.y+size.y));
         const double shift=rt_mode_?0:double(candle_ms)/2;
         // NoInputs disables ImPlot hover updates as well as pan/zoom. Keep
         // inspection active over the plot and its time-axis gutter.
@@ -242,6 +247,7 @@ void ChartWidget::render_realtime_liquidation_strip() {
         }
         ImPlot::EndPlot();
     }
+    ImPlot::PopStyleVar();
     ImGui::PopID();
 }
 

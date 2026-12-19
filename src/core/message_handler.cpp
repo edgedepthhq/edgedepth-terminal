@@ -696,6 +696,7 @@ void MessageHandler::handle_candles_batch(const Terminal::Pair& pair, int64_t ti
         candle.tsell = candle_pb.tsell();
         candle.final = candle_pb.final();
         candle.trade_stats_unavailable = candle_pb.trade_stats_unavailable();
+        candle.as_of_ms = candle_pb.as_of_ms();
 
         candles.push_back(candle);
     }

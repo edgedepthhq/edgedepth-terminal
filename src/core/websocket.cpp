@@ -24,6 +24,8 @@ bool WebSocketClient::connect(const std::string& url) {
     url_ = url;
     reconnect_enabled_ = true;
     retry_count_ = 0;
+    lost_from_ms_ = 0;
+    gap_pending_ = false;
     return open_socket();
 }
 
@@ -48,6 +50,10 @@ bool WebSocketClient::open_socket() {
 
 void WebSocketClient::release_socket() {
     const auto old = socket_;
+    // An open socket going away is a loss whatever ends it (a close, an error,
+    // a failed ready-state read): the next open repairs from its last frame.
+    if (is_connected_ && lost_from_ms_ <= 0)
+        lost_from_ms_ = last_frame_ms_ > 0 ? last_frame_ms_ : opened_at_ms_;
     socket_ = 0;
     is_connected_ = false;
     if (old <= 0) return;
@@ -86,10 +92,12 @@ double WebSocketClient::planned_restart_remaining_ms() const {
     return std::max(0.0, planned_restart_until_ms_ - emscripten_get_now());
 }
 
-bool WebSocketClient::take_reconnected_after_restart() {
-    const bool r = reconnected_after_restart_;
-    reconnected_after_restart_ = false;
-    return r;
+bool WebSocketClient::take_reconnect_gap(double& from_ms, bool& planned) {
+    if (!gap_pending_) return false;
+    gap_pending_ = false;
+    from_ms = gap_from_ms_;
+    planned = gap_planned_;
+    return true;
 }
 
 double WebSocketClient::reconnected_age_ms() const {
@@ -184,10 +192,15 @@ EM_BOOL WebSocketClient::on_open(int eventType, const EmscriptenWebSocketOpenEve
     client->opened_at_ms_ = emscripten_get_now();
     client->last_frame_ms_ = -1;
     client->last_close_ = CloseInfo{};
+    if (client->lost_from_ms_ > 0) {
+        client->gap_from_ms_ = client->lost_from_ms_;
+        client->gap_planned_ = client->planned_restart_since_ms_ > 0;
+        client->gap_pending_ = true;
+        client->lost_from_ms_ = 0;
+    }
     if (client->planned_restart_since_ms_ > 0) {
         client->last_outage_ms_ = client->opened_at_ms_ - client->planned_restart_since_ms_;
         client->reconnected_at_ms_ = client->opened_at_ms_;
-        client->reconnected_after_restart_ = true;
         client->planned_restart_since_ms_ = 0;
         client->planned_restart_until_ms_ = 0;
     }

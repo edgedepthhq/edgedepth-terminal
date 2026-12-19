@@ -181,6 +181,10 @@ namespace Terminal {
         int64_t timestamp_ms;
         bool final;
         bool trade_stats_unavailable = false;
+        // Set on the last candle of a history batch answered as of a clock:
+        // the batch holds nothing traded at or after this time, so this
+        // candle may be a period still forming at that clock.
+        int64_t as_of_ms = 0;
     };
 
     struct Candles {

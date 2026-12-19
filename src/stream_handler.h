@@ -119,8 +119,13 @@ public:
         int64_t timeframe = 60
     ) const;
 
+    // History for a replay chart. as_of (the default) says before_timestamp_ms
+    // is the replay clock: the answer holds nothing traded at or after it, and
+    // the period the clock is inside comes back as it stood then, marked with
+    // Candle.as_of_ms. Pass false only when the server's clock may open before
+    // that time (replay_create::opens_where_asked).
     void request_candles_before(const Terminal::Pair &pair, int64_t timeframe, int64_t before_timestamp_ms,
-                                size_t count) const;
+                                size_t count, bool as_of = true) const;
 
     // Scrub-preview candles (replay only): asks the box for the FULL replay
     // window at (near) this timeframe. The server resolves the range from its

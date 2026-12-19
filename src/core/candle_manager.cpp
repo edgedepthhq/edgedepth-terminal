@@ -105,6 +105,21 @@ void CandleManager::merge_recent(std::span<const Terminal::Candle> batch) {
     const int64_t period_ms = timeframe_seconds_ * 1000;
     const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
+    // A batch holding a FINAL candle of a later period proves the building one
+    // over: finalize it first. A feed that was away (a replay paused it, and
+    // no trade or update() rolled this manager meanwhile) leaves the candle
+    // from before the hole "building", and every candle of the hole, all newer
+    // than it, would be skipped below as the building period's. The server's
+    // live candle (final = false) never counts, so a current building candle
+    // stays with the live feed.
+    if (has_current_candle_) {
+        for (const auto& c : batch) {
+            if (c.final && c.timestamp_ms > current_candle_.timestamp_ms) {
+                finalize_current_candle();
+                break;
+            }
+        }
+    }
     const int64_t open_period = has_current_candle_ ? current_candle_.timestamp_ms
                                                     : now_ms - (now_ms % period_ms);
     size_t changed = 0;
@@ -175,6 +190,9 @@ void CandleManager::change_timeframe(const int64_t new_timeframe_seconds) {
     // from coarser candles; there the flat-from-open reset loses at most one
     // new-TF period and self-heals at the period roll.
     carried_candle_valid_ = false;
+    // A seek whose history is still loading: the prints on the wire are from
+    // the position it left, whatever timeframe they are asked in.
+    const bool seek_loading = replay_start_time_ms_ > 0 && is_loading_ && !tape_continues_;
     if (replay_start_time_ms_ > 0 && new_timeframe_seconds > timeframe_seconds_ &&
         new_timeframe_seconds >= 60) {
         const int64_t new_tf_ms = new_timeframe_seconds * 1000;
@@ -253,7 +271,19 @@ void CandleManager::change_timeframe(const int64_t new_timeframe_seconds) {
     stream_mgr_.subscribe_candles(candle_stream_key_, live_handler);
     // Trigger reload - replay mode requests candles ending at the playhead
     is_loading_ = true;
-    if (replay_start_time_ms_ > 0) {
+    // A switch is not a seek: the tape plays on, so the prints of the load are
+    // kept (and any still held from a load this one replaces: the as-of time
+    // asked below is the last print applied, and they all follow it).
+    tape_continues_ = !seek_loading;
+    replay_floor_ms_ = 0;
+    joined_prints_.clear();
+    if (replay_start_time_ms_ > 0 && !replay_tape_known()) {
+        // Nothing has printed since an opening the server may have put before
+        // the start: there is no clock to ask as of. Whole periods, as before.
+        history_clock_ms_ = replay_playhead_ms() + 1;
+        stream_mgr_.request_candles_before(
+            pair_, timeframe_seconds_, history_clock_ms_, preload_count_, false);
+    } else if (replay_start_time_ms_ > 0) {
         // End the batch AT the playhead. The server (and the pack engine)
         // answer with `bucket < end`, so end = playhead + 1 includes the
         // period the playhead is inside and nothing after it. The previous
@@ -262,17 +292,39 @@ void CandleManager::change_timeframe(const int64_t new_timeframe_seconds) {
         // candle, and rendered as a flat ghost candle one period AHEAD of the
         // playhead with the live-price tag pinned to its open until playback
         // reached it (the TF-switch artifact).
+        history_clock_ms_ = replay_tape_ms() + 1;
         stream_mgr_.request_candles_before(
-            pair_, timeframe_seconds_, replay_playhead_ms() + 1, preload_count_);
+            pair_, timeframe_seconds_, history_clock_ms_, preload_count_);
     } else {
         stream_mgr_.request_historical_candles(pair_, timeframe_seconds_, preload_count_);
     }
 }
 
 void CandleManager::reset_for_seek(int64_t seek_time_ms) {
+    // A seek restarts the tape at the target, after this request is answered:
+    // prints that arrive before the history are from the old position.
+    tape_continues_ = false;
+    restart_at(seek_time_ms);
+}
+
+void CandleManager::join_replay(const CandleManager& running) {
+    const int64_t tape_ms = running.replay_tape_ms();
+    tape_continues_ = true;
+    restart_at(tape_ms + 1);
+    // An answer may stop at the start of the clock's minute (fold_played).
+    const auto& played = running.realtime_trades_.trades();
+    auto from = std::lower_bound(played.begin(), played.end(), tape_ms - 60000,
+        [](const Terminal::Trade& t, int64_t ts) { return t.timestamp_ms < ts; });
+    joined_prints_.assign(from, played.end());
+}
+
+void CandleManager::restart_at(int64_t seek_time_ms) {
     // Clear all candle data
     candles_.clear();
     has_current_candle_ = false;
+    replay_floor_ms_ = 0;
+    joined_prints_.clear();
+    tape_start_known_ = true;
     // A seek discards any TF-switch continuation that was still in flight.
     carried_candle_valid_ = false;
     // Drop the recent-tick ring buffer: a seek jumps to a new time, so the old
@@ -297,6 +349,7 @@ void CandleManager::reset_for_seek(int64_t seek_time_ms) {
 
     // Update replay time to the seek position
     replay_start_time_ms_ = seek_time_ms;
+    history_clock_ms_ = seek_time_ms;
 
     // Keep initial_load_complete_ = true so incoming replay data isn't dropped
     // while we wait for the historical batch. The batch will just prepend when
@@ -312,6 +365,9 @@ void CandleManager::trim_candles_after(int64_t cutoff_ms) {
     clear_ticks(); // Future line points and prints belong to the old traversal.
     carried_candle_valid_ = false;
     replay_start_time_ms_ = cutoff_ms;
+    // The cutoff's period restarts from its open below; the periods before it
+    // stay as they closed, so only prints from its start on count again.
+    replay_floor_ms_ = get_candle_timestamp(cutoff_ms);
     // Remove the building candle if it's past the cutoff
     if (has_current_candle_ && current_candle_.timestamp_ms > cutoff_ms) {
         has_current_candle_ = false;
@@ -364,10 +420,19 @@ size_t CandleManager::visible_candles_for_timeframe() const {
 
 void CandleManager::handle_trade(const Terminal::Trade& trade) {
     realtime_trades_.append(trade);
-    if (!initial_load_complete_) {
-        // Don't build candles until the batch arrives. Live, keep the trade
-        // for fold_pending_trades so the request's round trip leaves no gap.
-        if (replay_start_time_ms_ == 0) {
+    // Don't build candles until the history batch arrives: a building candle
+    // made before it collides with the batch (doubled candles, wrong open,
+    // high and low). Replay rebuilds the series on the initial load, a
+    // timeframe switch, a seek and a chart joining the tape. A scroll-back or
+    // reference load (older_pending_) only prepends older candles: gating on
+    // it dropped trades for the whole round trip, and froze a replay chart for
+    // good when nothing older existed (no answer comes).
+    const bool replay = replay_start_time_ms_ > 0;
+    if (!initial_load_complete_ || (is_loading_ && replay)) {
+        // Keep the trade for the fold once the batch lands, so the request's
+        // round trip leaves no gap. After a replay seek the prints still on
+        // the wire belong to the old position and are dropped instead.
+        if (!replay || tape_continues_) {
             if (pending_trades_.size() >= kMaxPendingTrades)
                 pending_trades_.erase(pending_trades_.begin(),
                     pending_trades_.begin() + static_cast<std::ptrdiff_t>(kMaxPendingTrades / 2));
@@ -375,21 +440,17 @@ void CandleManager::handle_trade(const Terminal::Trade& trade) {
         }
         return;
     }
-    // After a seek, suppress trade-based candle building until the historical
-    // batch arrives. Without this, trades create a building candle at the seek
-    // target before the batch, then the batch collides with it - producing
-    // doubled candles with wrong open/high/low. Seeks are replay-only. A
-    // scroll-back or reference load (older_pending_) only prepends older
-    // candles: gating on it dropped trades for the whole round trip, and froze
-    // a replay chart for good when nothing older existed (no answer comes).
-    if (is_loading_ && replay_start_time_ms_ > 0) return;
+    apply_trade(trade);
+}
+
+void CandleManager::apply_trade(const Terminal::Trade& trade) {
+    // The history already holds everything that traded before its as-of time.
+    if (replay_start_time_ms_ > 0 && trade.timestamp_ms < replay_floor_ms_) return;
     if (seam_from_ms_ > 0 && live_from_ms_ == 0) live_from_ms_ = get_candle_timestamp(trade.timestamp_ms);
-    // Track latest replay time for timeframe-change batch requests
+    // The replay tape position: where a timeframe switch or a chart opened
+    // mid-replay asks for history as of.
     if (replay_start_time_ms_ > 0 && trade.timestamp_ms > replay_latest_time_ms_) {
         replay_latest_time_ms_ = trade.timestamp_ms;
-    }
-    static int replay_trade_count = 0;
-    if (replay_start_time_ms_ > 0 && ++replay_trade_count <= 10) {
     }
     // Feed the recent-tick ring buffer BEFORE building the candle so the Line
     // chart moves tick-by-tick (live and replay). Timeframe-independent.
@@ -588,65 +649,21 @@ void CandleManager::handle_candle(const Terminal::Candle& candle) {
         return;
     }
 
-    // After a seek, suppress streaming candle messages until the historical
-    // batch arrives. Without this, streaming ticks from the new consumer
-    // create a building candle before the batch, then the batch arrives and
-    // collides - producing doubled candles and mixed green/red bodies.
-    // Replay-only, as in handle_trade.
-    if (is_loading_ && replay_start_time_ms_ > 0) {
-        return;
-    }
-
-    // During drip-feed after rewind, suppress server candle messages.
-    // They carry accumulated OHLCV from the original 15s tick period which
-    // includes price data from AFTER the rewind target. Trades alone are
-    // sufficient to build candles incrementally.
-    if (suppress_candle_messages_) {
+    // Build forming replay candles from trades alone. A completed bar can
+    // contain a high, low or volume from beyond the current playhead.
+    if (replay_start_time_ms_ > 0) {
         return;
     }
 
     // Align candle timestamp to our timeframe boundary.
-    // Replay sends raw 15s ticks with 15s-aligned timestamps but timeframe=300
-    // in the WSPayload envelope. Snapping to the 5m boundary ensures all ticks
-    // within one period merge into a single candle instead of creating duplicates.
     Terminal::Candle aligned = candle;
     const int64_t tf_ms = timeframe_seconds_ * 1000;
     if (tf_ms > 0) {
         aligned.timestamp_ms = (candle.timestamp_ms / tf_ms) * tf_ms;
     }
 
-    // Trades drive the replay clock. After a boundary seek there may be no
-    // building candle yet; an ahead-of-clock server tick must not create one.
-    if (replay_start_time_ms_ > 0 && aligned.timestamp_ms > replay_playhead_ms()) {
-        return;
-    }
-
-    // During replay, raw 15s candle ticks are ALL marked final=true (NATS stores
-    // the final state of each 15s tick). But we're aggregating into 5m candles,
-    // so treat them as partial updates. The candle only truly finalizes when the
-    // next 5m period begins (timestamp rolls). This keeps the building candle
-    // alive between 15s ticks so trades can update it tick-by-tick.
-    if (replay_start_time_ms_ > 0) {
-        aligned.final = false;
-        // Track latest replay time for timeframe-change batch requests
-        if (aligned.timestamp_ms > replay_latest_time_ms_) {
-            replay_latest_time_ms_ = aligned.timestamp_ms;
-        }
-    }
-
-    static int candle_count = 0;
-    if (++candle_count <= 5) {
-    }
-
-    // During replay, reject ticks for periods BEFORE the building candle.
-    // Out-of-order data would displace the building candle from rightmost position.
-    if (replay_start_time_ms_ > 0 && has_current_candle_ &&
-        aligned.timestamp_ms < current_candle_.timestamp_ms) {
-        return;  // Drop out-of-order replay tick
-    }
-
     if (!aligned.final) {
-        // LIVE coexistence guard (2026-06-28, §3C - higher-TF price-follow bug):
+        // Coexistence guard (2026-06-28, §3C - higher-TF price-follow bug):
         // If this period is ALREADY a finalized candle (the wall-clock finalizer in update()
         // closed it at the TF boundary, or a server final landed) and it is NOT the current
         // building candle, do NOT spawn a building candle at that same timestamp. A
@@ -658,7 +675,7 @@ void CandleManager::handle_candle(const Terminal::Candle& candle) {
         // late partials and next-period trades are sparser, so it lingers. build_candle_from_trade
         // already guards this for trades; mirror it here for server partials. Merge H/L/volume
         // into the finalized candle in place (trades keep its close tracking live) and return.
-        if (replay_start_time_ms_ == 0 && !candles_.empty() &&
+        if (!candles_.empty() &&
             candles_.back().timestamp_ms == aligned.timestamp_ms &&
             !(has_current_candle_ && current_candle_.timestamp_ms == aligned.timestamp_ms)) {
             auto& back = candles_.back();
@@ -679,23 +696,16 @@ void CandleManager::handle_candle(const Terminal::Candle& candle) {
         }
         // Partial update - merge with building candle
         if (has_current_candle_ && current_candle_.timestamp_ms == aligned.timestamp_ms) {
-            // During replay, keep the continuity-fixed open from the first tick.
-            // In live mode, server is authoritative for open price.
-            if (replay_start_time_ms_ == 0) {
-                current_candle_.open = aligned.open;
-            }
+            // The server is authoritative for the open price.
+            current_candle_.open = aligned.open;
             current_candle_.high = std::max(current_candle_.high, aligned.high);
             current_candle_.low = std::min(current_candle_.low, aligned.low);
-            // Close: in LIVE mode the trade tape is the real-time price. The server's
-            // partial candle for an aggregated TF (5m/15m/1h/…) carries a close built
+            // Close: the trade tape is the real-time price. The server's partial
+            // candle for an aggregated TF (5m/15m/1h/…) carries a close built
             // from completed sub-candles, so it LAGS the tape - adopting it here
             // stalled the building candle below price on every TF above 1m (1m looked
             // fine only because its server close already equals the latest trade).
-            // Let trades own the live close (build_candle_from_trade); take the server
-            // close only during replay, where there's no live tape to drive it.
-            if (replay_start_time_ms_ > 0) {
-                current_candle_.close = aligned.close;
-            }
+            // Trades own the close (build_candle_from_trade).
             current_candle_.volume = aligned.volume;
             current_candle_.trade_stats_unavailable = aligned.trade_stats_unavailable;
             current_candle_.vbuy = aligned.vbuy;
@@ -703,41 +713,16 @@ void CandleManager::handle_candle(const Terminal::Candle& candle) {
             current_candle_.tbuy = aligned.tbuy;
             current_candle_.tsell = aligned.tsell;
             // Enforce OHLC invariants - prevents mixed red/green rendering
-            // when continuity-open diverges from tick data
             current_candle_.high = std::max({current_candle_.open, current_candle_.close, current_candle_.high});
             current_candle_.low = std::min({current_candle_.open, current_candle_.close, current_candle_.low});
         } else {
-            // Different period than the building candle. (BEHIND ticks were already
-            // dropped above, so with a building candle present this tick is AHEAD.)
-            //
-            // During REPLAY, do NOT advance the building candle on a server tick
-            // alone. The 15s candle-tick stream and the trade stream are delivered
-            // independently and the tick stream often races a beat ahead, so a tick
-            // for period T+1 can arrive before T's last trades. Advancing here would
-            // finalize the still-active T and make T+1 the building candle - then T's
-            // trailing trades land via the out-of-order path and keep updating T,
-            // which now renders 2nd-from-last, while the premature T+1 sits (near-)
-            // empty at the rightmost. That's the "1m candle updates the 2nd-from-last
-            // until the minute closes" bug. Let TRADES drive period advancement (they
-            // do, in build_candle_from_trade); drop the ahead-tick. A matching trade
-            // will create the new period and a same-period tick then enriches it.
-            // (Replay targets are dense-trade symbols, so every period gets trades.)
-            if (replay_start_time_ms_ > 0 && has_current_candle_) {
-                return;
-            }
-            // No building candle yet (or live mode): the tick establishes/advances it.
+            // A different period than the building candle: the tick establishes
+            // or advances it.
             if (has_current_candle_ && current_candle_.timestamp_ms != aligned.timestamp_ms) {
                 finalize_current_candle();
             }
             current_candle_ = aligned;
             has_current_candle_ = true;
-            // During REPLAY only: fix open for continuity with previous candle's close.
-            // In live mode, server's open is authoritative - don't override.
-            if (replay_start_time_ms_ > 0 && !candles_.empty()) {
-                current_candle_.open = candles_.back().close;
-                current_candle_.high = std::max(current_candle_.high, current_candle_.open);
-                current_candle_.low = std::min(current_candle_.low, current_candle_.open);
-            }
         }
         return;
     }
@@ -810,6 +795,7 @@ void CandleManager::handle_candle_batch(std::span<const Terminal::Candle> batch)
         is_loading_ = false;
         older_pending_ = false;
         carried_candle_valid_ = false;
+        if (replay_start_time_ms_ > 0) fold_replay_trades();
         return;
     }
     // Backend sends oldest → newest. Historical requests can race a TF
@@ -818,6 +804,14 @@ void CandleManager::handle_candle_batch(std::span<const Terminal::Candle> batch)
     // batch creates [old..new, old..new], violating the sorted-timestamp
     // invariant used by chart binary searches and the candle-derived liq field.
     const bool had_candles = !candles_.empty();
+    // A marked answer to a clock other than the one last asked for (a request
+    // a later seek or switch overtook): the series would be rebuilt from the
+    // wrong moment, ahead of the tape or cut short, and the right answer,
+    // which follows, would then only be prepended. Keep loading for that one.
+    if (replay_start_time_ms_ > 0 && !had_candles && batch.back().as_of_ms > 0 &&
+        !answers_clock(batch.back().as_of_ms)) {
+        return;
+    }
     const int64_t prepend_before = had_candles
         ? candles_.front().timestamp_ms
         : std::numeric_limits<int64_t>::max();
@@ -836,6 +830,7 @@ void CandleManager::handle_candle_batch(std::span<const Terminal::Candle> batch)
         is_loading_ = false;
         older_pending_ = false;
         carried_candle_valid_ = false;
+        if (replay_start_time_ms_ > 0) fold_replay_trades();
         return;
     }
     // Trim excess from FRONT (oldest prepended data), not back (newest live data).
@@ -853,7 +848,11 @@ void CandleManager::handle_candle_batch(std::span<const Terminal::Candle> batch)
         // (reset_for_seek keeps initial_load_complete_ true, but its batch
         // rebuilds the series from empty and needs the same treatment).
         initial_load_complete_ = true;
-        adopt_replay_building_candle();
+        // Only a batch that rebuilt the series ends at the clock. A page
+        // prepended to existing candles (scroll-back, or another chart's
+        // batch on the same key) says nothing about the forming period.
+        adopt_replay_building_candle(had_candles ? 0 : batch.back().as_of_ms);
+        if (!had_candles) fold_replay_trades();
     } else if (!initial_load_complete_) {
         initial_load_complete_ = true;
 
@@ -941,24 +940,107 @@ int64_t CandleManager::fold_pending_trades() {
     return first_live;
 }
 
-// Replay batches end at the playhead (`bucket < playhead + 1`), so the LAST
-// batch candle is the playhead's own period whenever the playhead sits
-// mid-period - and from the DB (or a pack seed) that candle carries the FULL
-// period's OHLCV, including data that has not been replayed yet. Leaving it
-// finalized leaks the future (the giant active candle with a wick playback
-// hasn't reached). Popping a candle from a period the playhead has ALREADY
-// LEFT is just as wrong: it flattens real, fully-played history (boundary-
-// aligned deep-link anchors and boundary-snapped scrubber seeks hit exactly
-// that case). So: pop as the building candle ONLY when the last candle's
-// period contains the playhead.
-void CandleManager::adopt_replay_building_candle() {
+// Whether a batch marked as_of_ms answers the clock this series last asked
+// for. An answer stops at that clock, at the start of its minute (a server
+// holding no trades there, a pack's one-minute seed) or at the start of its
+// second (a pack's one-second seed).
+bool CandleManager::answers_clock(int64_t as_of_ms) const {
+    const int64_t clock = history_clock_ms_;
+    return as_of_ms == clock || as_of_ms == clock / 60000 * 60000 || as_of_ms == clock / 1000 * 1000;
+}
+
+// An answer that stops before the clock it was asked for leaves out the
+// prints from there to the clock, and on a timeframe switch or a chart joining
+// the tape nothing plays them again. They are the manager's own played prints
+// (a switch) or the running manager's (a join).
+void CandleManager::fold_played(int64_t from_ms, int64_t before_ms) {
+    auto fold = [&](const auto& prints) {
+        auto it = std::lower_bound(prints.begin(), prints.end(), from_ms,
+            [](const Terminal::Trade& t, int64_t ts) { return t.timestamp_ms < ts; });
+        for (; it != prints.end() && it->timestamp_ms < before_ms; ++it) build_candle_from_trade(*it);
+    };
+    if (!joined_prints_.empty()) fold(joined_prints_);
+    else fold(realtime_trades_.trades());
+    joined_prints_.clear();
+}
+
+// The prints a replay kept while its history was loading (a timeframe switch
+// or a chart joining the tape), in arrival order, behind the batch. Those the
+// history already holds are dropped by apply_trade's as-of floor.
+void CandleManager::fold_replay_trades() {
+    if (pending_trades_.empty()) return;
+    std::vector<Terminal::Trade> kept;
+    kept.swap(pending_trades_);
+    for (const auto& trade : kept) apply_trade(trade);
+}
+
+// A replay batch that rebuilt the series ends at the clock it was asked for.
+//
+// as_of_ms > 0: the server (or the pack engine) answered as of that time. The
+// batch holds nothing traded at or after it, and its last candle, when the
+// time falls inside its period, is that period exactly as the tape had played
+// it: it becomes the forming candle as it is. Tape prints before as_of_ms are
+// already in the history and are ignored from here on (replay_floor_ms_).
+//
+// as_of_ms == 0 (a page prepended to existing candles, a server before
+// 2026-11-30, a pack without one-minute seeds): the as-of floor is left as it
+// is. The batch ends at `bucket < playhead + 1`, so the LAST candle is the
+// playhead's own period whenever the playhead sits mid-period, and it carries
+// the FULL period's OHLCV, including data that has not been replayed yet.
+// Leaving it finalized leaks the future (the giant active candle with a wick
+// playback hasn't reached). Popping a candle from a period the playhead has
+// ALREADY LEFT is just as wrong: it flattens real, fully-played history
+// (boundary-aligned deep-link anchors and boundary-snapped scrubber seeks hit
+// exactly that case). So: pop as the building candle ONLY when the last
+// candle's period contains the playhead, and reset it to its open.
+void CandleManager::adopt_replay_building_candle(int64_t as_of_ms) {
     if (candles_.empty()) {
         carried_candle_valid_ = false;
         return;
     }
     const int64_t tf_ms = timeframe_seconds_ * 1000;
-    const int64_t playhead = replay_playhead_ms();
     const auto& last = candles_.back();
+    if (as_of_ms > 0) {
+        replay_floor_ms_ = as_of_ms;
+        carried_candle_valid_ = false;
+        if (as_of_ms > last.timestamp_ms && as_of_ms < last.timestamp_ms + tf_ms) {
+            bool forming = true;
+            if (!has_current_candle_) {
+                current_candle_ = last;
+            } else if (current_candle_.timestamp_ms == last.timestamp_ms) {
+                // The tape opened before this page arrived (a replay's first
+                // page is not waited for): the forming candle holds the prints
+                // from as_of_ms on, and the page what traded before them.
+                Terminal::Candle joined = last;
+                joined.high = std::max(last.high, current_candle_.high);
+                joined.low = std::min(last.low, current_candle_.low);
+                joined.close = current_candle_.close;
+                joined.volume += current_candle_.volume;
+                joined.vbuy += current_candle_.vbuy;
+                joined.vsell += current_candle_.vsell;
+                joined.tbuy += current_candle_.tbuy;
+                joined.tsell += current_candle_.tsell;
+                current_candle_ = joined;
+            } else {
+                forming = false;  // The tape is already past this period: it stays history.
+            }
+            if (forming) {
+                current_candle_.final = false;
+                has_current_candle_ = true;
+                candles_.pop_back();
+                mark_dirty();
+            }
+        }
+        // The answer stopped before the clock, and the tape will not play
+        // that stretch again (a seek's tape does, from the answer's time on).
+        if (tape_continues_ && as_of_ms < history_clock_ms_) {
+            fold_played(as_of_ms, history_clock_ms_);
+            replay_floor_ms_ = history_clock_ms_;
+            mark_dirty();
+        }
+        return;
+    }
+    const int64_t playhead = replay_playhead_ms();
     if (playhead < last.timestamp_ms || playhead >= last.timestamp_ms + tf_ms) {
         carried_candle_valid_ = false;
         return;
@@ -971,7 +1053,7 @@ void CandleManager::adopt_replay_building_candle() {
     }
     if (timeframe_seconds_ >= 60) {
         // The aggregate tables serve full-period candles - reset to the open so
-        // replayed ticks/trades rebuild only what has actually played.
+        // replayed trades rebuild only what has actually played.
         current_candle_.high   = current_candle_.open;
         current_candle_.low    = current_candle_.open;
         current_candle_.close  = current_candle_.open;

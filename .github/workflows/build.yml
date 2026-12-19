@@ -63,6 +63,11 @@ jobs:
       - name: WebSocket reconnect regression
         run: bash tests/wasm/run_websocket_reconnect.sh "$PWD/build"
 
+      - name: Replay candle timing and return to live
+        run: |
+          bash tests/wasm/run_replay_candle_clock.sh "$PWD/build"
+          bash tests/wasm/run_candle_seam.sh "$PWD/build"
+
       - name: Heatmap live-column regression
         run: bash tests/wasm/run_heatmap_live.sh "$PWD/build"
 

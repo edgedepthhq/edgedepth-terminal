@@ -110,6 +110,45 @@ int main() {
     check(kept, "a server candle with fewer trades never replaces ours");
     check(cm.building_candle().timestamp_ms == s + 25000, "the building period stays live");
 
+    // Return from a replay: live was paused for its whole span, so the live
+    // 1m series still holds the candle that was building when it began, cut
+    // short. The refetch's answer must fill the span, not be skipped as
+    // "newer than the building candle".
+    {
+        const Terminal::Pair ckb{"binancef", "ckbusdt"};
+        CandleManager live(ckb, 60, sm);
+        const StreamKey ckb_candles{ckb, Terminal::Stream::Candles, 60};
+        const StreamKey ckb_trades{ckb, Terminal::Stream::Trades, 0};
+        const int64_t m = now / 60000 * 60000;  // the current minute
+        const int64_t paused = m - 28 * 60000;  // replay entered 28 minutes ago
+        live.initial_load();
+        std::vector<Terminal::Candle> hist;
+        for (int i = 5; i >= 1; --i) hist.push_back(candle(paused - i * 60000, 0.0017, 3));
+        sm.dispatch_candles_impl(ckb_candles, hist);
+        sm.dispatch_trade_impl(ckb_trades, {0.00171, 1, paused + 5000, true});
+        check(live.has_building_candle() && live.building_candle().timestamp_ms == paused,
+              "the minute the replay began is building, then live pauses");
+
+        live.request_recent(31);
+        std::vector<Terminal::Candle> span;
+        for (int64_t t = paused; t < m; t += 60000) span.push_back(candle(t, 0.0018, 9));
+        span.push_back(candle(m, 0.0018, 4, false));  // the server's live candle
+        sm.dispatch_candles_impl(ckb_candles, span);
+
+        check(!live.has_building_candle(), "the stale building candle is finalized, nothing newer invented");
+        check(live.count() == 5 + 28, "every minute of the replay's span is filled");
+        bool contiguous = true;
+        for (size_t i = 1; i < live.count(); ++i)
+            contiguous &= live.candles()[i].timestamp_ms == live.candles()[i - 1].timestamp_ms + 60000;
+        check(contiguous, "no gap remains between the old history and now");
+        check(live.candles()[5].timestamp_ms == paused && live.candles()[5].tbuy == 9,
+              "the cut-short minute takes the server's full candle");
+        check(live.candles().back().timestamp_ms == m - 60000, "the current minute stays with the live feed");
+        sm.dispatch_trade_impl(ckb_trades, {0.00181, 1, m + 1000, true});
+        check(live.has_building_candle() && live.building_candle().timestamp_ms == m,
+              "a live trade builds the current minute after the repair");
+    }
+
     // Replay seek: no next-minute tick can establish a future building bar
     // before trades arrive. Exercise two subscribers as in a floating chart.
     const Terminal::Pair replay_pair{"binancef", "metusdt"};

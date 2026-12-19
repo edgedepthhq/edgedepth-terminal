@@ -26,11 +26,15 @@ public:
     // and the shell shows the early-access banner with a countdown.
     bool planned_restart_active() const;
     double planned_restart_remaining_ms() const;
-    // One-shot: true on the first call after a socket reopened following a
-    // planned restart; last_outage_ms() is how long that gap was.
-    bool take_reconnected_after_restart();
+    // After a planned restart: how long that gap was and how long ago the
+    // socket came back (the shell's "back online" note).
     double last_outage_ms() const { return last_outage_ms_; }
     double reconnected_age_ms() const;
+    // One-shot: true on the first call after a socket reopened following ANY
+    // lost connection, planned or not. from_ms (emscripten_get_now clock) is
+    // the last frame the lost socket delivered, so data may be missing from
+    // there; planned says the hub announced a restart.
+    bool take_reconnect_gap(double& from_ms, bool& planned);
 
     bool send_text(const std::string& message) const;
     bool send_binary(const std::uint8_t* data, size_t length) const;
@@ -71,7 +75,10 @@ private:
     double planned_restart_until_ms_ = 0;
     double reconnected_at_ms_ = 0;
     double last_outage_ms_ = 0;
-    bool reconnected_after_restart_ = false;
+    double lost_from_ms_ = 0;   // an open socket was lost; data may be missing from here
+    double gap_from_ms_ = 0;    // the loss the latest reopen ended, until taken
+    bool gap_pending_ = false;
+    bool gap_planned_ = false;
     CloseInfo last_close_;
     EMSCRIPTEN_WEBSOCKET_T socket_;
     bool is_connected_;

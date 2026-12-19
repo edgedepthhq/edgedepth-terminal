@@ -95,6 +95,7 @@ target_sources(drawing_merge_test PRIVATE ${CMAKE_CURRENT_LIST_DIR}/../../src/co
 target_link_libraries(drawing_merge_test PRIVATE nlohmann_json::nlohmann_json)
 
 add_terminal_native_test(dispatch_queue_bound_test dispatch_queue_bound_test.cpp)
+add_terminal_native_test(candle_refetch_test candle_refetch_test.cpp)
 
 add_terminal_native_test(realtime_bubbles_test realtime_bubbles_test.cpp)
 target_link_libraries(realtime_bubbles_test PRIVATE nlohmann_json::nlohmann_json)

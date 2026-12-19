@@ -29,6 +29,7 @@
 #include <zstd.h>
 #include <nlohmann/json.hpp>
 
+#include "core/candle_refetch.h"
 #include "core/message_handler.h"
 #include "core/message_context.h"
 #include "core/message_parser.h"
@@ -417,38 +418,39 @@ static void on_ws_message(const uint8_t* data, size_t len, WsLane lane) {
     }
 }
 
-// After a planned hub restart the live feed skipped the outage: charts miss
-// a period (or hold a partial one on each edge). Re-fetch the newest candles
-// of every open chart and merge them in place - once right away for what the
-// new hub has built since it came up, and once more a few minutes later,
-// after the server has rebuilt the outage minutes from exchange klines
-// (consumer_recovery_candles in redeploy.sh, ~2-3 min after ready).
-static double g_refetch_at_ms[2] = {0, 0};
-static double g_refetch_outage_ms = 0;
+// The live feed missed a stretch: a hidden window's dispatch queue dropped its
+// oldest entries, the socket was down, or the hub restarted. Charts miss those
+// periods (or hold a partial one on each edge). Re-fetch the newest candles of
+// every open chart and merge them in place, reaching back to where the stretch
+// began (candle_refetch.h): once soon for what the server already holds, and
+// once more later for what it had yet to store.
+static candle_refetch::Plan g_candle_refetch;
+// When a replay paused the live feeds (context swap callback): the return to
+// live repairs the charts from there.
+static candle_refetch::LivePause g_live_pause;
 
-static void refetch_recent_candles(double outage_ms) {
+static void refetch_recent_candles(double from_ms, double now_ms) {
     for (auto& w : g_app.widgets) {
         if (!w->is_open || w->type() != WidgetType::Chart) continue;
         auto* chart = static_cast<ChartWidget*>(w.get());
         const double tf_ms = static_cast<double>(chart->timeframe_seconds()) * 1000.0;
         // Sized in candles, so the cap must be too: the old 40 covered 40
         // minutes of a 1m chart but only 40 seconds of a 1s one.
-        const size_t count = std::clamp(static_cast<size_t>(outage_ms / std::max(tf_ms, 1.0)) + 3,
-                                        static_cast<size_t>(3), CandleManager::INITIAL_PRELOAD_CANDLES);
-        chart->candles().request_recent(count);
+        chart->candles().request_recent(candle_refetch::Plan::count(
+            from_ms, now_ms, tf_ms, CandleManager::INITIAL_PRELOAD_CANDLES));
     }
 }
 
-static void tick_restart_refetch() {
+// Main loop only: a hidden window shows no candles, and asking once it is
+// shown again reaches back over every hole it collected while away.
+static void tick_candle_refetch() {
     if (!g_app.ws_client || !g_app.ws_client->is_connected()) return;
+    // A replay's charts read the replay's candles, which this must not touch;
+    // the plan waits for the return to live.
+    if (g_app.replay_mgr && g_app.replay_mgr->is_active()) return;
     const double now = emscripten_get_now();
-    for (double& at : g_refetch_at_ms) {
-        if (at > 0 && now >= at) {
-            at = 0;
-            refetch_recent_candles(g_refetch_outage_ms);
-        }
-    }
-    if (g_refetch_at_ms[0] == 0 && g_refetch_at_ms[1] == 0) g_refetch_outage_ms = 0;
+    double from_ms = 0;
+    if (g_candle_refetch.take_due(now, from_ms)) refetch_recent_candles(from_ms, now);
 }
 
 static void on_ws_status(const std::string& status) {
@@ -467,11 +469,17 @@ static void on_ws_status(const std::string& status) {
     if (status == "Connected") {
         if (g_app.ob_mgr) g_app.ob_mgr->set_realtime_transport_open(true);
         g_app.stream_mgr->update_websocket_handle(g_app.ws_client->get_handle());
-        if (g_app.ws_client->take_reconnected_after_restart()) {
-            const double now = emscripten_get_now();
-            g_refetch_outage_ms = g_app.ws_client->last_outage_ms();
-            g_refetch_at_ms[0] = now + 2000;
-            g_refetch_at_ms[1] = now + 240000;
+        double gap_from_ms = 0;
+        bool planned_restart = false;
+        if (g_app.ws_client->take_reconnect_gap(gap_from_ms, planned_restart)) {
+            // After a planned restart the second pass waits for the server to
+            // rebuild the outage minutes from exchange klines
+            // (consumer_recovery_candles in redeploy.sh, ~2-3 min after ready).
+            // Any other drop left the hub running, so those minutes are stored
+            // already; the second pass only picks up sub-minute seconds its
+            // trade capture (10 s buckets) had not written yet.
+            g_candle_refetch.schedule(gap_from_ms, emscripten_get_now(), 2000,
+                                      planned_restart ? 240000 : 30000);
         }
 
         // Embedded lesson/studio mode: the socket is still needed (replay frames
@@ -1079,15 +1087,16 @@ void render_historical_replay_error_overlay() {
 #endif
 }
 
-void drain_data_dispatches(double budget_ms, bool profile) {
+// Returns the dispatches executed: one batch at most, the rest stays queued.
+size_t drain_data_dispatches(double budget_ms, bool profile) {
     // Drain queued dispatches from data thread → fire widget callbacks on main
     // thread. TIME-BUDGETED: ingest storms (replay catch-up, reconnect bursts)
     // used to execute unbounded in one frame - the classic 90-FPS dip. The
     // remainder stays queued in order and resumes next frame.
+    size_t n = 0;
     if (g_app.data_thread && g_app.data_thread->is_running()) {
         if (profile) g_profiler.begin("Dispatch");
-        const size_t n = g_app.data_thread->drain_dispatches(*g_app.stream_mgr,
-                                                             budget_ms);
+        n = g_app.data_thread->drain_dispatches(*g_app.stream_mgr, budget_ms);
         if (profile) {
             g_profiler.end("Dispatch");
             g_profiler.add_count("Dispatch", static_cast<long>(n));
@@ -1097,11 +1106,11 @@ void drain_data_dispatches(double budget_ms, bool profile) {
         }
         // The queue is bounded (DispatchQueue::kMaxPending): a window hidden
         // long enough drops its oldest trades and candle updates. Repair the
-        // charts the same way a planned hub restart does, with a recent-candle
-        // refetch reaching back to where the window stopped draining; RT trade
-        // archives keep the gap. The second pass picks up the newest dropped
-        // seconds, which sub-minute history only serves once the server's
-        // trade capture (10 s buckets) has reached its database.
+        // charts with a recent-candle refetch reaching back to where the
+        // window stopped draining; RT trade archives keep the gap. The second
+        // pass picks up the newest dropped seconds, which sub-minute history
+        // only serves once the server's trade capture (10 s buckets) has
+        // reached its database.
         std::uint64_t dropped = 0;
         double gap_start_ms = 0.0;
         if (g_app.data_thread->dispatch_queue().take_drops(dropped, gap_start_ms)) {
@@ -1110,22 +1119,36 @@ void drain_data_dispatches(double budget_ms, bool profile) {
             exposure::SummaryHistory::invalidate_all("V2 dispatch gap; reload required");
 #endif
             if (profile) g_profiler.add_count("DispDropped", static_cast<long>(dropped));
-            const double span_ms = std::max(0.0, DispatchQueue::steady_ms() - gap_start_ms);
-            g_refetch_outage_ms = std::max(g_refetch_outage_ms, span_ms);
+            // gap_start_ms is on the queue's steady clock: carry it over as an age.
             const double now = emscripten_get_now();
-            g_refetch_at_ms[0] = now + 2000;
-            if (g_refetch_at_ms[1] == 0) g_refetch_at_ms[1] = now + 30000;
+            const double age_ms = std::max(0.0, DispatchQueue::steady_ms() - gap_start_ms);
+            g_candle_refetch.schedule(now - age_ms, now, 2000, 30000);
         }
     }
+    return n;
 }
 
 #ifdef __EMSCRIPTEN__
 extern "C" EMSCRIPTEN_KEEPALIVE void capture_background_live() {
     if (g_app.done || !EM_ASM_INT({ return document.hidden; }) ||
         !g_app.replay_mgr || g_app.replay_mgr->is_active()) return;
+    // The main loop runs on animation frames, which stop while hidden, so a
+    // socket lost now would stay down until the window is shown again.
+    if (g_app.ws_client) g_app.ws_client->tick();
     // Browsers throttle timers, but even a minute cadence is inside the depth
     // owner's five-minute ring. A frozen/discarded page still leaves real gaps.
-    drain_data_dispatches(12.0, false);
+    // After 5 hidden minutes Chrome wakes this once a minute, so the budget
+    // must cover a minute of arrivals: at 12 ms a busy market outran it and
+    // the queue dropped its oldest quarter. Nothing is drawn while hidden, so
+    // a long drain costs no frame; with no backlog it returns at once. One
+    // drain runs one batch, and finishing a carried one leaves the newer
+    // arrivals queued, so drain again while the budget lasts.
+    constexpr double kHiddenDrainBudgetMs = 250.0;
+    const double drain_from = DispatchQueue::steady_ms();
+    for (double left = kHiddenDrainBudgetMs; left > 0.0;
+         left = kHiddenDrainBudgetMs - (DispatchQueue::steady_ms() - drain_from)) {
+        if (drain_data_dispatches(left, false) == 0) break;
+    }
     const int64_t clock = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::system_clock::now().time_since_epoch()).count();
     RealtimeArchive::update_live(*g_app.ob_mgr, *g_app.stream_mgr, clock);
@@ -1630,7 +1653,7 @@ void main_loop() {
     apply_hosted_replay_transition();
     if (g_app.ws_client) g_app.ws_client->tick();
     if (g_app.replay_ws_client) g_app.replay_ws_client->tick();
-    tick_restart_refetch();
+    tick_candle_refetch();
     static std::chrono::steady_clock::time_point last_frame{};
     static bool has_previous_frame = false;
     const auto now = std::chrono::steady_clock::now();
@@ -2364,6 +2387,12 @@ int main(int, char**) {
             workspace::checkpoint_live();
             // Stop live data from the backend
             g_app.stream_mgr->pause_live_subscriptions();
+            // Live charts miss every candle from here until the return to
+            // live. An embedded boot never loaded live history: nothing to
+            // repair, and its source changes must not refetch into it.
+            if (!EducationBoot::instance().boot_embedded()) {
+                g_live_pause.begin(emscripten_get_now());
+            }
             // Also unsubscribe live debug (managed separately from StreamManager)
             if (g_app.debug_mgr) {
                 g_app.debug_mgr->unsubscribe();
@@ -2568,6 +2597,15 @@ int main(int, char**) {
                 if (g_app.debug_mgr) {
                     g_app.debug_mgr->subscribe(g_initial_route.symbol);
                 }
+                // Re-subscribing only brings new candles: the live charts
+                // still lack the replay's whole span, which used to stay
+                // blank until a reload. Refetch it like a dropped socket.
+                // The hub kept running, so the minutes are stored already
+                // and the first pass goes at once (tick_candle_refetch, once
+                // the replay is no longer active); the second picks up the
+                // newest seconds, which sub-minute history only serves once
+                // the trade capture (10 s buckets) has written them.
+                g_live_pause.end(g_candle_refetch, emscripten_get_now(), 0, 30000);
             }
         }
     });

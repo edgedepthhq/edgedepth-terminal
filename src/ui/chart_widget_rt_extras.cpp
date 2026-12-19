@@ -405,6 +405,9 @@ void ChartWidget::render_realtime_cvd_lane() {
     // Two pixels per column keeps the step line light at any width.
     const int columns = int(std::clamp(ImGui::GetContentRegionAvail().x * 0.5f, 1.0f, float(RealtimeCvdSeries::kMaxColumns)));
     rt_cvd_.build(trades, from, to, rt_clock_ms_, columns);
+    // The chart's own side padding (render_chart, the indicator panes): BeginAlignedPlots evens out only the
+    // axis gutters, so a pane on the theme's zero padding was 20 px wider and stretched the crosshair.
+    ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(10, ImPlot::GetStyle().PlotPadding.y));
     if (ImPlot::BeginPlot("##RealtimeCVD", ImVec2(-1, height),
             ImPlotFlags_NoTitle | ImPlotFlags_NoLegend | ImPlotFlags_NoMouseText | ImPlotFlags_NoInputs)) {
         ImPlot::SetupAxis(ImAxis_X1, nullptr, labels ? ImPlotAxisFlags_None : ImPlotAxisFlags_NoTickLabels | ImPlotAxisFlags_NoTickMarks);
@@ -481,5 +484,6 @@ void ChartWidget::render_realtime_cvd_lane() {
         }
         ImPlot::EndPlot();
     }
+    ImPlot::PopStyleVar();
     ImGui::PopID();
 }

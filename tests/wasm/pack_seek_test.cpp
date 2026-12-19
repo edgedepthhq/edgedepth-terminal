@@ -111,6 +111,64 @@ struct PackReplayEngineTest {
         delta.set_previous_update_id(105); delta.set_first_update_id(106);
         books.apply_book_update_from_pb(pair, delta);
         check(!books.copy_realtime_since(pair, 0, samples), "real depth gap still invalidates reconstructed book");
+        // History asked as of a replay clock stops there. Seed candles are
+        // whole periods: the period the clock is inside is rebuilt from the
+        // finished minutes before it and the batch says where it stops.
+        const int64_t B = 1795861200000;  // a five-minute boundary
+        auto add = [](pb::Candles& to, int64_t ts, int64_t tf, double open, double high,
+                      double low, double close, double volume) {
+            auto* c = to.add_values();
+            c->set_timestamp_ms(ts); c->set_timeframe(tf); c->set_open(open); c->set_high(high);
+            c->set_low(low); c->set_close(close); c->set_volume(volume); c->set_vbuy(volume);
+            c->set_tbuy(1); c->set_final(true);
+        };
+        pb::Candles minutes;
+        add(minutes, B - 60000, 60, 9, 9, 9, 9, 1);
+        add(minutes, B,         60, 10, 12, 9, 11, 5);
+        add(minutes, B + 60000, 60, 11, 13, 10, 12, 7);
+        add(minutes, B + 120000, 60, 12, 30, 12, 20, 9);  // the minute the clock is inside
+        auto five = [&] {
+            pb::Candles out;
+            add(out, B - 300000, 300, 8, 9, 8, 9, 40);
+            add(out, B, 300, 10, 30, 9, 25, 99);  // the whole period, its later high included
+            return out;
+        };
+        pb::Candles out = five();
+        PackReplayEngine::end_at_clock(&minutes, 60000, 300, B + 150000, out);
+        const auto& part = out.values(1);
+        check(out.values_size() == 2 && part.timestamp_ms() == B && part.timeframe() == 300 &&
+              part.open() == 10 && part.high() == 13 && part.low() == 9 && part.close() == 12 &&
+              part.volume() == 12 && part.tbuy() == 2 && !part.final(),
+              "the clock's period holds only the minutes finished before it");
+        check(part.as_of_ms() == B + 120000 && out.values(0).as_of_ms() == 0,
+              "the batch says where it stops: the start of the clock's minute");
+        out = five();
+        PackReplayEngine::end_at_clock(&minutes, 60000, 300, B + 20000, out);
+        check(out.values_size() == 1 && out.values(0).timestamp_ms() == B - 300000 &&
+              out.values(0).high() == 9 && out.values(0).as_of_ms() == B,
+              "a period with no finished minute is left out, and the batch stops at its start");
+        out = five();
+        PackReplayEngine::end_at_clock(&minutes, 60000, 300, B + 300000, out);
+        check(out.values_size() == 2 && out.values(1).high() == 30 && out.values(1).as_of_ms() == B + 300000,
+              "a clock on the period's end keeps the finished period");
+        pb::Candles late_seed;
+        add(late_seed, B + 60000, 60, 11, 13, 10, 12, 7);
+        out = five();
+        PackReplayEngine::end_at_clock(&late_seed, 60000, 300, B + 150000, out);
+        check(out.values(1).high() == 30 && out.values(1).as_of_ms() == 0,
+              "a seed that starts after the period leaves the batch unmarked");
+        out = five();
+        PackReplayEngine::end_at_clock(nullptr, 60000, 300, B + 150000, out);
+        check(out.values(1).as_of_ms() == 0, "a pack without the finer seed leaves the batch unmarked");
+        pb::Candles seconds, fifteen;
+        add(seconds, B, 1, 10, 10, 10, 10, 1);
+        add(seconds, B + 3000, 1, 10, 11, 10, 11, 2);
+        add(seconds, B + 9000, 1, 11, 40, 11, 40, 3);  // after the clock
+        add(fifteen, B, 15, 10, 40, 10, 40, 6);
+        PackReplayEngine::end_at_clock(&seconds, 1000, 15, B + 7500, fifteen);
+        check(fifteen.values(0).high() == 11 && fifteen.values(0).volume() == 3 &&
+              fifteen.values(0).as_of_ms() == B + 7000,
+              "below a minute the period is rebuilt from finished seconds");
         std::printf("pack seek regression: %d failures\n", failures);
         return failures;
     }

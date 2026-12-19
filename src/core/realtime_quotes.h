@@ -3,6 +3,17 @@
 #include <cmath>
 #include <deque>
 
+// A quote at least as recent as sampled depth can lead it. If an older quote
+// disagrees with either side of a newer book by more than half a tick,
+// display the book instead. Compare exchange timestamps in milliseconds.
+inline bool realtime_quote_stands(const Terminal::BookTicker& quote, int64_t book_ms,
+                                  double book_bid, double book_ask, double tick) {
+    if (quote.timestamp_ms <= 0) return false;
+    if (book_ms <= 0 || quote.timestamp_ms >= book_ms) return true;
+    const double slack = tick > 0 ? tick * 0.5 : 0.0;
+    return std::fabs(quote.best_bid - book_bid) <= slack && std::fabs(quote.best_ask - book_ask) <= slack;
+}
+
 // Independent top-of-book observations. Never mutate sequenced depth with these.
 class RealtimeQuotes {
 public:

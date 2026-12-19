@@ -38,6 +38,18 @@ int main() {
     const json preload = json::parse(join_message(create, "tok", 300, 720));
     CHECK(preload["data"]["preload_candles"]["timeframe"] == 300);
     CHECK(preload["data"]["preload_candles"]["count"] == 720);
+    // It is asked as of the clock playback opens at, when that is where the
+    // box opens: at the anchor (1500 here), or at a start on a minute.
+    CHECK(preload["data"]["preload_candles"]["as_of"] == true);
+    CHECK(opens_where_asked(60000, 600000, 0));
+    CHECK(opens_where_asked(60000, 600000, 60000));    // an anchor on the start is no anchor
+    CHECK(opens_where_asked(100000, 600000, 130000));  // anchored mid-minute
+    CHECK(!opens_where_asked(100000, 600000, 0));      // the box opens at 61 s, before 100 s
+    CHECK(!opens_where_asked(60000, 600000, 700000));  // an anchor past the window is ignored by the box
+    json unaligned = create;
+    unaligned["start_timestamp"] = 100000;
+    unaligned.erase("anchor_timestamp");
+    CHECK(json::parse(join_message(unaligned, "tok", 300, 720))["data"]["preload_candles"]["as_of"] == false);
     CHECK(!json::parse(join_message(create, "tok", 0, 720))["data"].contains("preload_candles"));
     // No token yet: the box must see none at all, and answer AUTH_REQUIRED.
     CHECK(!json::parse(join_message(create, ""))["data"].contains("entitlement_token"));

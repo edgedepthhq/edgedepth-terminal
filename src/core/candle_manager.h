@@ -130,7 +130,14 @@ public:
 
     // Set the replay start time. When non-zero, change_timeframe() requests
     // historical candles ending at this time instead of the latest data.
-    void set_replay_time(int64_t start_time_ms) { replay_start_time_ms_ = start_time_ms; }
+    // opens_here: the replay tape opens at start_time_ms. False when the
+    // server may open before it (replay_create::opens_where_asked): until the
+    // first print arrives nothing here knows where the tape is.
+    void set_replay_time(int64_t start_time_ms, bool opens_here = true) {
+        replay_start_time_ms_ = start_time_ms;
+        history_clock_ms_ = start_time_ms;
+        tape_start_known_ = opens_here;
+    }
     int64_t replay_start_time_ms() const { return replay_start_time_ms_; }
 
     // Clear all candle data and re-request historical candles up to seek_time_ms.
@@ -138,21 +145,35 @@ public:
     // re-requests the historical context for the new position.
     void reset_for_seek(int64_t seek_time_ms);
 
+    // The newest time this market's replay tape has played here: the last
+    // print, or where the tape was put (a seek, the opening) while nothing has
+    // printed since. Unlike the playhead it never runs ahead of a tape that
+    // opened before the replay's start.
+    int64_t replay_tape_ms() const {
+        return replay_latest_time_ms_ > 0 ? replay_latest_time_ms_ : replay_start_time_ms_;
+    }
+    bool replay_tape_known() const { return replay_latest_time_ms_ > 0 || tape_start_known_; }
+
+    // A manager that starts while the replay is already playing (a chart
+    // opened mid-replay), from the market's running manager: history is asked
+    // as of the millisecond after its last print, and the prints that arrive
+    // while it loads are kept, since the tape does not restart.
+    void join_replay(const CandleManager& running);
+
     // Remove candles with timestamps after cutoff_ms and reset building candle.
     // Used by << (backward skip) to trim "future" candles from the display
     // without doing a full data reload.
     void trim_candles_after(int64_t cutoff_ms);
 
-    // Suppress server candle messages (trades still build candles).
-    // Used during drip-feed after rewind - server candle messages in the
-    // buffer carry the FULL 15s tick OHLCV which includes "future" data.
-    void set_suppress_candle_messages(bool suppress) { suppress_candle_messages_ = suppress; }
-
 private:
     void unsubscribe();
     void build_candle_from_trade(const Terminal::Trade& trade);
     void finalize_current_candle();
-    void adopt_replay_building_candle();
+    void adopt_replay_building_candle(int64_t as_of_ms);
+    void restart_at(int64_t seek_time_ms);
+    void apply_trade(const Terminal::Trade& trade);
+    void fold_replay_trades();
+    void fold_played(int64_t from_ms, int64_t before_ms);
     int64_t get_candle_timestamp(int64_t trade_timestamp_ms) const;
     int64_t replay_playhead_ms() const {
         return std::max(replay_start_time_ms_, replay_latest_time_ms_);
@@ -192,12 +213,31 @@ private:
     void merge_recent(std::span<const Terminal::Candle> batch);
     bool initial_load_complete_ = false;
 
-    // Live trades that arrive while the initial batch is in flight. They used
+    // Trades that arrive while a history batch is in flight: live, the initial
+    // one; in replay, one whose tape keeps playing (tape_continues_). They used
     // to be discarded, so the chart had no candles between the end of the
     // history and the batch's arrival. Bounded; the oldest half goes first.
     static constexpr size_t kMaxPendingTrades = 65536;
     std::vector<Terminal::Trade> pending_trades_;
     int64_t fold_pending_trades();
+    // Replay: the tape plays on while the history loads (a timeframe switch,
+    // a chart opened mid-replay), so its prints are kept for the fold. False
+    // after a seek, which restarts the tape once the history is answered.
+    bool tape_continues_ = false;
+    // Replay: the as-of time of the history this series was rebuilt from
+    // (Candle.as_of_ms). Tape prints before it are already in that history.
+    int64_t replay_floor_ms_ = 0;
+    // Replay: the clock the series was last asked to be rebuilt as of. An
+    // answer marked for another clock (a request a later one overtook) is
+    // dropped: the answer asked for follows it.
+    int64_t history_clock_ms_ = 0;
+    bool answers_clock(int64_t as_of_ms) const;
+    // Replay: false between an opening the server may have put before the
+    // start and the first print (set_replay_time).
+    bool tape_start_known_ = true;
+    // Replay, a chart joining the tape: the running manager's prints of the
+    // last minute, for an answer that stops before the clock (fold_played).
+    std::vector<Terminal::Trade> joined_prints_;
 
     // Sub-minute history is rebuilt server-side from captured trades, which
     // reach its database in 10 s buckets flushed up to 10 s later, so the
@@ -224,7 +264,6 @@ private:
     bool follow_live_ = true;
     int64_t replay_start_time_ms_ = 0;  // 0 = live mode, >0 = replay mode
     int64_t replay_latest_time_ms_ = 0;
-    bool suppress_candle_messages_ = false;  // True during drip-feed after rewind
 
     std::chrono::steady_clock::time_point last_load_time_;
 

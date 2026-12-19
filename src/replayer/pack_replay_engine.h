@@ -116,7 +116,11 @@ private:
         int64_t tf_sec;
         int64_t count;
         int64_t end_ms;  // 0 = playhead
+        bool as_of = false;  // end_ms is a replay clock: nothing at or after it
     };
+    const pb::Candles* candle_seed(int64_t tf_sec);
+    static void end_at_clock(const pb::Candles* finer, int64_t unit_ms, int64_t tf_sec,
+                             int64_t end_ms, pb::Candles& out);
     struct PendingFootprintReq {
         int64_t start_ms;
         int64_t end_ms;

@@ -34,6 +34,20 @@ inline Path path_from_choice(const std::string& choice) {
     return choice == "post" ? Path::PostThenJoin : Path::OneMessage;
 }
 
+// Whether playback opens exactly where the first history page ends, so that
+// page can be asked as of that time (StreamManager::request_candles_before).
+// An anchored session opens at its anchor. Without one the box opens a second
+// after the START'S MINUTE: later than a start
+// on a minute, but up to 59 s BEFORE one that is not, and a page as of that
+// start would hold what the clock has not reached. That page is asked the old
+// way (whole periods; the chart resets the one the start is inside).
+// start_ms, end_ms and anchor_ms are the create document's own fields.
+inline bool opens_where_asked(int64_t start_ms, int64_t end_ms, int64_t anchor_ms) {
+    if (anchor_ms > end_ms) return false;      // the box ignores it; the chart does not
+    if (anchor_ms > start_ms) return true;
+    return start_ms % 60000 == 0;
+}
+
 // The join_replay frame that creates and joins. `create` is the exact POST
 // /replay/session body, so the box validates the same document either way.
 // A positive preload asks the box to send the chart's first history page
@@ -43,8 +57,15 @@ inline std::string join_message(const nlohmann::json& create, const std::string&
                                 int64_t preload_timeframe_s = 0, int64_t preload_count = 0) {
     nlohmann::json data = {{"create", create}};
     if (!token.empty()) data["entitlement_token"] = token;
-    if (preload_timeframe_s > 0 && preload_count > 0)
-        data["preload_candles"] = {{"timeframe", preload_timeframe_s}, {"count", preload_count}};
+    if (preload_timeframe_s > 0 && preload_count > 0) {
+        // as_of: the page ends at the clock playback opens at, as the request
+        // it stands in for does.
+        const bool as_of = opens_where_asked(create.value("start_timestamp", int64_t{0}),
+                                             create.value("end_timestamp", int64_t{0}),
+                                             create.value("anchor_timestamp", int64_t{0}));
+        data["preload_candles"] = {{"timeframe", preload_timeframe_s}, {"count", preload_count},
+                                   {"as_of", as_of}};
+    }
     return nlohmann::json{{"method", "join_replay"}, {"data", std::move(data)}}.dump();
 }
 

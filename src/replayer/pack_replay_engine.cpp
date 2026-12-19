@@ -743,6 +743,7 @@ bool PackReplayEngine::handle_request_json(const std::string& msg) {
             req.tf_sec = data.value("timeframe", static_cast<int64_t>(300));
             req.count = static_cast<int64_t>(data.value("count", 500));
             req.end_ms = data.value("end_time", static_cast<int64_t>(0));
+            req.as_of = req.end_ms > 0 && data.value("as_of", false);
             pending_candle_reqs_.push_back(req);
             return true;
         }
@@ -781,6 +782,73 @@ bool PackReplayEngine::handle_request_json(const std::string& msg) {
     }
 }
 
+// Locate + cache-parse the candle seed for a timeframe; null when the pack
+// carries none.
+const pb::Candles* PackReplayEngine::candle_seed(int64_t tf_sec) {
+    auto it = candle_seed_cache_.find(tf_sec);
+    if (it == candle_seed_cache_.end()) {
+        const std::string* blob = nullptr;
+        for (const auto& seed : header_.candle_seeds()) {
+            if (seed.timeframe_sec() == tf_sec) { blob = &seed.candles(); break; }
+        }
+        if (!blob) return nullptr;
+        pb::Candles parsed;
+        if (!parsed.ParseFromArray(blob->data(), static_cast<int>(blob->size()))) return nullptr;
+        it = candle_seed_cache_.emplace(tf_sec, std::move(parsed)).first;
+    }
+    return &it->second;
+}
+
+// Reconstruct the candle as of the replay clock.
+// Seed candles are whole periods, so the one the clock is inside
+// holds trades the replay has not played. It is rebuilt here from the finer
+// seed's finished units before the clock (one-minute candles for a minute
+// chart and above, one-second candles below), and the batch's last candle is
+// marked with the time the batch stops at. The tape supplies the rest: the
+// chart ignores prints before that time and adds those from it on, and a pack
+// seek re-delivers every trade from the pack's opening. A period with nothing
+// finished before the clock is left out. Without the finer seed, or when it
+// starts after the period, the batch goes out unmarked and the chart resets
+// the period to its open, as before.
+void PackReplayEngine::end_at_clock(const pb::Candles* finer, int64_t unit_ms, int64_t tf_sec,
+                                    int64_t end_ms, pb::Candles& out) {
+    if (!finer || finer->values_size() == 0 || out.values_size() == 0) return;
+    const int64_t tf_ms = tf_sec * 1000;
+    const int64_t as_of = end_ms / unit_ms * unit_ms;
+    pb::Candle* last = out.mutable_values(out.values_size() - 1);
+    const int64_t bucket = last->timestamp_ms();
+    if (as_of < bucket + tf_ms) {
+        if (finer->values(0).timestamp_ms() > bucket) return;
+        pb::Candle part;
+        bool have = false;
+        for (const auto& unit : finer->values()) {
+            if (unit.timestamp_ms() < bucket) continue;
+            if (unit.timestamp_ms() >= as_of) break;
+            if (!have) {
+                part = unit;
+                part.set_timestamp_ms(bucket);
+                part.set_timeframe(tf_sec);
+                part.set_final(false);
+                have = true;
+                continue;
+            }
+            part.set_high(std::max(part.high(), unit.high()));
+            part.set_low(std::min(part.low(), unit.low()));
+            part.set_close(unit.close());
+            part.set_volume(part.volume() + unit.volume());
+            part.set_vbuy(part.vbuy() + unit.vbuy());
+            part.set_vsell(part.vsell() + unit.vsell());
+            part.set_tbuy(part.tbuy() + unit.tbuy());
+            part.set_tsell(part.tsell() + unit.tsell());
+            part.set_trade_stats_unavailable(
+                part.trade_stats_unavailable() || unit.trade_stats_unavailable());
+        }
+        if (have) *last = part;
+        else out.mutable_values()->RemoveLast();
+    }
+    if (out.values_size() > 0) out.mutable_values(out.values_size() - 1)->set_as_of_ms(as_of);
+}
+
 void PackReplayEngine::serve_pending_requests() {
     serve_footprint_requests();
     serve_vpvr_requests();
@@ -789,23 +857,9 @@ void PackReplayEngine::serve_pending_requests() {
         PendingCandleReq req = pending_candle_reqs_.front();
         pending_candle_reqs_.pop_front();
 
-        // Locate + cache-parse the seed for this timeframe.
-        auto it = candle_seed_cache_.find(req.tf_sec);
-        if (it == candle_seed_cache_.end()) {
-            const std::string* blob = nullptr;
-            for (const auto& seed : header_.candle_seeds()) {
-                if (seed.timeframe_sec() == req.tf_sec) { blob = &seed.candles(); break; }
-            }
-            if (!blob) {
-                continue;  // mirrors the box's empty-result silence
-            }
-            pb::Candles parsed;
-            if (!parsed.ParseFromArray(blob->data(), static_cast<int>(blob->size()))) {
-                continue;
-            }
-            it = candle_seed_cache_.emplace(req.tf_sec, std::move(parsed)).first;
-        }
-        const pb::Candles& all = it->second;
+        const pb::Candles* seed = candle_seed(req.tf_sec);
+        if (!seed) continue;  // mirrors the box's empty-result silence
+        const pb::Candles& all = *seed;
 
         // F3 parity: strictly-before semantics match the box's `time < end`
         // query bound. An EXPLICIT end_ms is trusted as-is (clamped to the
@@ -834,6 +888,10 @@ void PackReplayEngine::serve_pending_requests() {
         const int first_idx = std::max(0, last_idx - static_cast<int>(want) + 1);
         for (int i = first_idx; i <= last_idx; i++) {
             out.add_values()->CopyFrom(all.values(i));
+        }
+        if (req.as_of) {
+            const bool minutes = req.tf_sec >= 60;
+            end_at_clock(candle_seed(minutes ? 60 : 1), minutes ? 60000 : 1000, req.tf_sec, end, out);
         }
         if (out.values_size() == 0) {
             // Box behavior: zero rows → no response frame at all.

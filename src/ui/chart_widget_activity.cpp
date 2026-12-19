@@ -197,6 +197,9 @@ void ChartWidget::render_activity_strip() {
     activity_header_height_=std::max(28.f,ImGui::GetCursorScreenPos().y-header_top);
     if(activity_collapsed_){ImGui::PopID();return;}
     ImGui::PushFont(Theme::Fonts::mono_sm());
+    // The chart's own side padding (render_chart, the indicator panes): BeginAlignedPlots evens out only the
+    // axis gutters, so a pane on the theme's zero padding was 20 px wider and stretched the crosshair.
+    ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding,ImVec2(10,ImPlot::GetStyle().PlotPadding.y));
     if(ImPlot::BeginPlot("##Activity",ImVec2(-1,84),ImPlotFlags_NoTitle|ImPlotFlags_NoLegend|ImPlotFlags_NoMouseText|ImPlotFlags_NoInputs)){
         ImPlot::SetupAxis(ImAxis_X1,nullptr,ImPlotAxisFlags_NoTickLabels);
         ImPlot::SetupAxis(ImAxis_Y1,nullptr,ImPlotAxisFlags_Opposite);
@@ -229,6 +232,7 @@ void ChartWidget::render_activity_strip() {
         }
         ImPlot::PopPlotClipRect();ImPlot::EndPlot();
     }
+    ImPlot::PopStyleVar();
     ImGui::PopID();ImGui::PopFont();
 }
 void ChartWidget::render_activity_alerts() {
