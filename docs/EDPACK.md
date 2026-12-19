@@ -20,6 +20,8 @@ Pause, change speed or scrub with the replay controls. Footprints need completed
 per-price volume minutes; older context candles may have none. See
 [coverage](DATA_SOURCES.md#why-some-replay-candles-have-no-footprint).
 
+For a specific moment, add `&packt=<epoch-ms>` to the local URL. The terminal seeks once playback is ready. [Try the recorded examples](REPLAY_GUIDE.md).
+
 ## Hosting a pack
 
 Pass `?pack=<URL-encoded HTTP(S) URL>&packsym=<symbol>` to the terminal.

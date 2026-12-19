@@ -39,6 +39,12 @@ Use Chrome or Firefox; Safari is unverified. [Setup, troubleshooting and source 
 Prefer no installation? [Play the same TUT recording in your browser](https://app.edgedepth.com/demo/20260809_071325_tutusdt_pump_4h_4h_371pct?utm_source=github&utm_medium=oss&utm_campaign=terminal):
 a recorded replay served by EdgeDepth, no account needed.
 
+## Explore four recorded markets
+
+[Find the busiest minute in each replay](docs/REPLAY_GUIDE.md). Open TUT, CYS, HFT or ZEC locally ten seconds before its peak and compare resting depth with the volume that traded. The guide includes 117 minutes of message counts and a script to reproduce them.
+
+[Read the v0.6.0 release notes](docs/RELEASE_0.6.0.md)
+
 ## What's included
 
 - **Order-book heatmap, DOM and time & sales:** watch resting liquidity and executed trades, with adjustable heatmap contrast and price grouping.
